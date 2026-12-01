@@ -14,13 +14,42 @@ const viewLabels = {drive:'My files', shared:'Shared with me', trash:'Trash'};
 const viewButtons = {drive:'myDrive', shared:'sharedDrive', trash:'trashDrive'};
 
 function sharedRoot(storage) {
-  const folders = storage.incomingShares.flatMap(({id, owner}) => {
+  const folders = storage.incomingShares.flatMap(({id, owner, access}) => {
     const file = storage.files[id];
     if (!file) return [];
+    file.shareGrant = {owner, write:access === 1 || access === 2};
     file.sharedBy = storage.shareContacts[owner] || 'MEGA member';
     return [file];
   });
   return {name:'Shared with me', children:folders};
+}
+
+function sharedGrant(file) {
+  for (let node = file; node; node = node.parent) {
+    if (node.shareGrant) return node.shareGrant;
+  }
+}
+
+function folderSize(folder) {
+  return descendants(folder).reduce((total, node) => total + (node.directory ? 0 : node.size || 0), 0);
+}
+
+function displayName(file) {
+  return file.name || (file.shareGrant ? 'Shared folder (' + file.nodeId + ')' :
+    file.directory ? 'Encrypted folder' : 'Encrypted file');
+}
+
+function renderSharedStorage() {
+  const summary = byId('sharedStorage');
+  const folder = locationView === 'shared' && active?.sharedFolders.at(-1);
+  const grant = folder && sharedGrant(folder);
+  summary.hidden = !grant;
+  if (!grant) return;
+  const owner = Array.from(accounts.values()).find(account => account.storage?.user === grant.owner);
+  const quota = owner?.quota;
+  const remaining = quota ? formatSize(Math.max(0, quota.total - quota.used)) : 'Unavailable on this account';
+  summary.textContent = 'Total folder size · ' + formatSize(folderSize(folder)) +
+    '   |   Owner storage remaining · ' + remaining + '   |   ' + (grant.write ? 'Can upload' : 'Read only');
 }
 
 function browsingPath() {
@@ -58,8 +87,9 @@ function showStatus(message) {
 function setBusy(value) {
   busy = value;
   document.querySelectorAll('button, select, #search').forEach(element => {
-    if (!element.closest('dialog')) element.disabled = value;
+    if (!element.closest('dialog, #uploadPanel')) element.disabled = value;
   });
+  for (const id of ['upload', 'refresh', 'unlink']) byId(id).disabled = value || Boolean(uploadJob);
   byId('up').disabled = value || !active || browsingPath().length < 2;
   if (!value) byId('progress').hidden = true;
 }
@@ -130,14 +160,17 @@ function renderFolder() {
   byId('trashDrive').hidden = !active?.storage?.trash;
   byId('trashHint').hidden = !trashView;
   byId('locations').hidden = !active?.storage;
+  renderSharedStorage();
   for (const [view, id] of Object.entries(viewButtons)) byId(id).setAttribute('aria-pressed', String(locationView === view));
   byId('drive').hidden = !folder;
   if (!folder) return;
   byId('locationTitle').textContent = viewLabels[locationView];
   byId('sharedHint').hidden = !shared || path.length > 1;
-  for (const id of ['folder', 'upload', 'selectFiles']) byId(id).hidden = !ownDrive;
+  for (const id of ['folder', 'selectFiles']) byId(id).hidden = !ownDrive;
+  byId('upload').hidden = !ownDrive && !(shared && sharedGrant(folder)?.write && folder.key);
+  byId('upload').textContent = shared ? 'Upload to this folder' : 'Upload file';
   byId('path').replaceChildren(...path.map((node, index) => {
-    const crumb = button(index === 0 && ownDrive ? 'Cloud Drive' : node.name || 'Encrypted folder',
+    const crumb = button(index === 0 && ownDrive ? 'Cloud Drive' : displayName(node),
       () => navigate(path.slice(0, index + 1)), 'crumb');
     if (index === path.length - 1) crumb.setAttribute('aria-current', 'location');
     return crumb;
@@ -146,7 +179,7 @@ function renderFolder() {
   files.replaceChildren();
   const query = byId('search').value.trim().toLowerCase();
   const scope = query ? descendants(path[0]) : (folder.children || []);
-  const entries = [...scope].filter(node => !query || (node.name || '').toLowerCase().includes(query)).sort((a, b) =>
+  const entries = [...scope].filter(node => !query || displayName(node).toLowerCase().includes(query)).sort((a, b) =>
     Number(b.directory) - Number(a.directory) || (a.name || '').localeCompare(b.name || ''));
   visible = entries;
   files.classList.toggle('grid', settings.view === 'grid');
@@ -162,7 +195,7 @@ function renderFolder() {
     files.append(empty);
   }
   for (const file of entries) {
-    const name = file.name || (file.directory ? 'Encrypted folder' : 'Encrypted file');
+    const name = displayName(file);
     const row = document.createElement('li');
     const actions = document.createElement('div');
     actions.className = 'actions';
@@ -179,8 +212,9 @@ function renderFolder() {
     detail.append(button(name, open, 'file-name'));
     const meta = document.createElement('small');
     const parent = query && file.parent && file.parent !== path[0] ? file.parent.name : '';
-    meta.textContent = [file.directory ? 'Folder' : formatSize(file.size),
-      shared && file.sharedBy ? 'From ' + file.sharedBy : '', parent].filter(Boolean).join(' · ');
+    meta.textContent = [file.directory ? (shared ? formatSize(folderSize(file)) + ' total' : 'Folder') : formatSize(file.size),
+      shared && file.sharedBy ? 'From ' + file.sharedBy : '',
+      shared && file.shareGrant ? (file.shareGrant.write ? 'Can upload' : 'Read only') : '', parent].filter(Boolean).join(' · ');
     detail.append(meta);
     row.append(detail);
     if (selecting && ownDrive) {
@@ -315,7 +349,7 @@ byId('login').onsubmit = async event => {
 };
 
 byId('unlink').onclick = async () => {
-  if (!active || busy || !confirm('Unlink ' + active.email + ' from CloudShelf?')) return;
+  if (!active || busy || uploadJob || !confirm('Unlink ' + active.email + ' from CloudShelf?')) return;
   const account = active;
   accounts.delete(account.email);
   if (!saveAccounts()) {
@@ -362,14 +396,13 @@ byId('refresh').onclick = async () => {
   }
 };
 byId('upload').onclick = () => {
-  operation = {account:active, folder:active.folders.at(-1)};
+  const folder = browsingPath().at(-1);
+  const shared = locationView === 'shared';
+  if (busy || uploadJob || !folder || locationView === 'trash' || (shared && (!sharedGrant(folder)?.write || !folder.key))) return;
+  operation = {account:active, folder, shared};
   setBusy(true);
   bridge.pickUpload();
 };
-
-function decode(value) {
-  return Uint8Array.from(atob(value), character => character.charCodeAt(0));
-}
 
 window.destination = async (result, detail) => {
   const file = operation?.file;
@@ -384,25 +417,12 @@ window.destination = async (result, detail) => {
   let stream;
   try {
     let done = 0;
-    stream = file.download({maxConnections:2, forceHttps:true});
-    await new Promise((resolve, reject) => {
-      stream.on('error', reject);
-      let writing = Promise.resolve();
-      stream.on('data', bytes => {
-        stream.pause();
-        writing = writing.then(async () => {
-          for (let offset = 0; offset < bytes.length; offset += 65536) {
-            if (!await bridge.writeDownload(bytes.subarray(offset, offset + 65536))) {
-              throw new Error('Could not write the destination file.');
-            }
-          }
-          done += bytes.length;
-          progress(done, file.size);
-          stream.resume();
-        }).catch(error => { reject(error); stream.destroy(); });
-      });
-      stream.on('end', () => writing.then(resolve, reject));
-    });
+    stream = file.download({maxConnections:4, forceHttps:true});
+    for await (const bytes of stream) {
+      if (!await bridge.writeDownload(bytes)) throw new Error('Could not write the destination file.');
+      done += bytes.length;
+      progress(done, file.size);
+    }
     if (done !== file.size) throw new Error('MEGA sent an incomplete file.');
     const saved = await bridge.finishDownload(true);
     if (!saved) throw new Error('Could not save the downloaded file.');
@@ -410,81 +430,180 @@ window.destination = async (result, detail) => {
     else {
       showStatus('Download ready for ' + file.name + '. ');
       byId('status').append(saved);
+      saved.focus();
+      saved.scrollIntoView({block:'nearest'});
     }
   } catch (error) {
+    stream?.destroy();
     await bridge.finishDownload(false);
     showStatus('Download failed. ' + errorMessage(error));
+    byId('status').scrollIntoView({block:'nearest'});
   } finally {
     setBusy(false);
   }
 };
 
-window.uploadSelection = async item => {
+let uploadJob;
+const uploadPanel = byId('uploadPanel');
+const uploadDetails = byId('uploadDetails');
+
+function updateUpload(job, message) {
+  byId('uploadMessage').textContent = message;
+  byId('uploadPause').textContent = job.paused ? 'Resume' : 'Pause';
+  byId('uploadPause').hidden = !job.direct || job.committing || !uploadJob;
+  byId('uploadCancel').hidden = job.committing || !uploadJob;
+  byId('uploadClose').hidden = Boolean(uploadJob);
+}
+
+byId('uploadToggle').onclick = () => {
+  uploadDetails.hidden = !uploadDetails.hidden;
+  byId('uploadToggle').setAttribute('aria-expanded', String(!uploadDetails.hidden));
+};
+byId('uploadClose').onclick = () => { uploadPanel.hidden = true; };
+byId('uploadPause').onclick = () => {
+  const job = uploadJob;
+  if (!job || job.committing || !job.direct) return;
+  job.paused = !job.paused;
+  if (job.paused) {
+    clearTimeout(job.timer);
+    updateUpload(job, 'Paused. In-flight chunks may finish.');
+  } else {
+    job.resume();
+    job.watch();
+    updateUpload(job, job.phase);
+  }
+};
+byId('uploadCancel').onclick = () => uploadJob?.controller.abort(new Error('Upload cancelled.'));
+
+window.uploadSelection = async file => {
   const target = operation;
   operation = null;
-  if (!target || !item?.name) {
+  if (!target || !file) {
     setBusy(false);
-    if (item?.error) showStatus(item.error);
     return;
   }
-  if (settings.uploadPath === 'server') {
-    showStatus('Uploading ' + item.name + ' through your companion server…');
-    progress(0, item.size);
-    bridge.serverUpload(settings.server, settings.apiKey, item.name, item.size);
-    return;
-  }
-  showStatus('Checking account quotas…');
-  progress(0, item.size);
+
+  const direct = target.shared || settings.uploadPath !== 'server';
+  const controller = new AbortController();
+  const {signal} = controller;
   let stream;
-  try {
-    await refreshQuotas();
-    const [choice] = CloudPool.candidates(quotaEntries(), item.size, settings.rule, settings.priority, settings.last);
-    if (!choice) throw new Error('No reachable MEGA account has enough free space.');
-    const recipient = accounts.get(choice.id);
-    const folder = recipient === target.account ? target.folder : recipient.storage.root;
-    if (recipient !== target.account) recipient.folders = [recipient.storage.root];
-    showStatus('Uploading ' + item.name + ' to ' + recipient.email + '…');
-    await new Promise((resolve, reject) => {
-      stream = folder.upload({name:item.name, size:item.size, forceHttps:true}, (error, file) => {
-        if (error) reject(error);
-        else resolve(file);
-      });
-      stream.on('error', reject);
-      stream.on('progress', event => progress(event.bytesLoaded, item.size));
-      if (item.size === 0) return;
-      let remaining = item.size;
-      async function pump() {
-        try {
-          while (remaining > 0) {
-            const value = await bridge.readUpload();
-            if (!value) throw new Error('The selected file ended before its reported size.');
-            const bytes = decode(value);
-            remaining -= bytes.length;
-            if (remaining < 0) throw new Error('The selected file changed during upload.');
-            if (!stream.write(bytes)) {
-              stream.once('drain', pump);
-              return;
-            }
-          }
-          stream.end();
-        } catch (error) {
-          stream.destroy();
-          reject(error);
-        }
+  let pause;
+  let wake;
+  let rejectOnAbort;
+  const stopped = new Promise((_, reject) => {
+    rejectOnAbort = () => { wake?.(); reject(signal.reason); };
+    signal.addEventListener('abort', rejectOnAbort, {once:true});
+  });
+  const job = {controller, direct, done:0, phase:'Preparing upload…',
+    resume:() => { wake?.(); wake = null; pause = null; },
+    watch() {
+      clearTimeout(job.timer);
+      if (!job.paused || job.committing) {
+        job.timer = setTimeout(() => controller.abort(new Error(job.committing
+          ? 'MEGA did not confirm the file. Refresh the destination before retrying.'
+          : 'No upload progress for 90 seconds. Select the file again to retry.')), 90000);
       }
-      pump();
-    });
-    if (recipient.quota) recipient.quota.used += item.size;
-    settings.last = recipient.email;
-    bridge.saveSettings(JSON.stringify(settings));
-    showStatus('Uploaded ' + item.name + ' to ' + recipient.email + (recipient === target.account ? '.' : ' / Cloud Drive.'));
+    }
+  };
+  uploadJob = job;
+  setBusy(false);
+  uploadPanel.hidden = uploadDetails.hidden = false;
+  byId('uploadToggle').setAttribute('aria-expanded', 'true');
+  byId('uploadName').textContent = file.name;
+  const bar = byId('uploadProgress');
+  bar.max = Math.max(1, file.size);
+  bar.value = 0;
+  byId('uploadBytes').textContent = '0 B / ' + formatSize(file.size);
+
+  function phase(message) {
+    job.phase = message;
+    if (!job.paused || job.committing) updateUpload(job, message);
+  }
+  function report(done) {
+    const confirmed = Math.min(file.size, done);
+    if (confirmed <= job.done) return;
+    job.done = confirmed;
+    bar.value = confirmed;
+    byId('uploadBytes').textContent = formatSize(confirmed) + ' / ' + formatSize(file.size) +
+      ' · ' + Math.min(100, Math.floor(confirmed * 100 / file.size)) + '%';
+    job.watch();
+  }
+  function commit() {
+    job.committing = true;
+    job.watch();
+    phase('Saving file in the destination…');
+  }
+  async function waitUntilResumed() {
+    while (job.paused && !signal.aborted) {
+      pause ||= new Promise(resolve => { wake = resolve; });
+      await pause;
+    }
+    signal.throwIfAborted();
+  }
+
+  let result;
+  job.watch();
+  try {
+    let {account:recipient, folder} = target;
+    if (direct && !target.shared) {
+      phase('Checking account quotas…');
+      await Promise.race([refreshQuotas(), stopped]);
+      const [choice] = CloudPool.candidates(quotaEntries(), file.size, settings.rule, settings.priority, settings.last);
+      if (!choice) throw new Error('No reachable MEGA account has enough free space.');
+      recipient = accounts.get(choice.id);
+      if (recipient !== target.account) folder = recipient.storage.root;
+    }
+    const destination = !direct ? 'companion server' : target.shared ? displayName(folder) : recipient.email;
+    phase('Uploading to ' + destination + '…');
+    if (!direct) {
+      await Promise.race([bridge.serverUpload(settings.server, settings.apiKey, file, signal, report, commit), stopped]);
+    } else {
+      await Promise.race([waitUntilResumed(), stopped]);
+      const uploaded = new Promise((resolve, reject) => {
+        stream = folder.upload({
+          name:file.name, size:file.size, forceHttps:true, maxConnections:4, signal,
+          requestTimeout:30000, beforeChunk:waitUntilResumed, beforeCommit:commit,
+          handleRetries(attempt, error, next) {
+            if (attempt >= 3) next(error);
+            else setTimeout(next, 1000 * attempt);
+          }
+        }, (error, node) => error ? reject(error) : resolve(node));
+        stream.on('error', reject);
+        stream.on('progress', event => report(event.bytesUploaded));
+      });
+      const pump = async () => {
+        for (let offset = 0; offset < file.size;) {
+          await waitUntilResumed();
+          const bytes = new Uint8Array(await file.slice(offset, offset + 128 * 1024).arrayBuffer());
+          signal.throwIfAborted();
+          offset += bytes.length;
+          await new Promise((resolve, reject) => stream.write(bytes, error => error ? reject(error) : resolve()));
+        }
+        if (file.size) stream.end();
+      };
+      await Promise.race([stopped, Promise.all([uploaded, pump()])]);
+      if (!target.shared) {
+        if (recipient.quota) recipient.quota.used += file.size;
+        settings.last = recipient.email;
+        bridge.saveSettings(JSON.stringify(settings));
+      }
+    }
+    report(file.size);
+    bar.value = bar.max;
+    result = 'Uploaded to ' + destination + '.';
+    if (!direct) reloadFolder(target.account).catch(() => {}).finally(renderFolder);
     refreshQuotas();
     renderFolder();
   } catch (error) {
-    showStatus('Upload failed. ' + errorMessage(error));
+    result = signal.aborted ? errorMessage(signal.reason) : 'Upload failed. ' + errorMessage(error);
+    controller.abort(error);
+    stream?.destroy();
   } finally {
-    bridge.finishUpload();
-    setBusy(false);
+    clearTimeout(job.timer);
+    signal.removeEventListener('abort', rejectOnAbort);
+    uploadJob = null;
+    for (const id of ['upload', 'refresh', 'unlink']) byId(id).disabled = busy;
+    updateUpload(job, result);
   }
 };
 
@@ -556,19 +675,6 @@ async function preview(file, kind) {
   }
 }
 
-window.serverUploadProgress = (done, total) => progress(done, total);
-window.serverUploadResult = async result => {
-  try {
-    if (result?.account) {
-      showStatus('Uploaded ' + result.name + ' to server pool account ' + result.account + '.');
-      if (active) {
-        try { await reloadFolder(active); renderFolder(); } catch {}
-      }
-      refreshQuotas();
-    } else showStatus('Server upload failed. ' + (result?.error || 'Check your server settings and connection.'));
-  } finally { setBusy(false); }
-};
-
 window.appBack = () => {
   if (byId('sharing').open) { if (!byId('createShare').disabled) byId('sharing').close(); }
   else if (byId('config').open) byId('config').close();
@@ -583,8 +689,11 @@ window.appBack = () => {
 function descendants(folder) {
   const result = [];
   const pending = [...(folder.children || [])];
+  const visited = new Set();
   while (pending.length) {
     const node = pending.pop();
+    if (visited.has(node)) continue;
+    visited.add(node);
     result.push(node);
     for (const child of node.children || []) pending.push(child);
   }
@@ -739,7 +848,7 @@ function refreshQuotas() {
       account.quota = Number.isFinite(quota.cstrg) && Number.isFinite(quota.mstrg)
         ? {used:quota.cstrg, total:quota.mstrg} : null;
     } catch { account.quota = null; }
-  })).then(renderQuota).finally(() => { quotaUpdate = null; });
+  })).then(() => { renderQuota(); renderSharedStorage(); }).finally(() => { quotaUpdate = null; });
   return quotaUpdate;
 }
 byId('quotaRefresh').onclick = refreshQuotas;

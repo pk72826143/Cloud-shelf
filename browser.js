@@ -1,8 +1,6 @@
 'use strict';
 
 (() => {
-  let chosen;
-  let position = 0;
   let output;
   let downloadName;
   let downloadUrl;
@@ -30,9 +28,7 @@
     document.body.append(input);
     function complete(file) {
       input.remove();
-      chosen = file || null;
-      position = 0;
-      window.uploadSelection(file ? {name:file.name, size:file.size} : null);
+      window.uploadSelection(file || null);
     }
     input.onchange = () => complete(input.files[0]);
     input.oncancel = () => complete(null);
@@ -46,7 +42,7 @@
     downloadUrl = null;
     const limit = 256 * 1024 ** 2;
     // The native picker avoids buffering large files. Embedded browsers may block it.
-    if (window.showSaveFilePicker) {
+    if (size > limit && window.showSaveFilePicker) {
       try {
         const file = await window.showSaveFilePicker({suggestedName:downloadName});
         output = await file.createWritable();
@@ -71,19 +67,54 @@
     wav:'audio/wav', ogg:'audio/ogg', opus:'audio/ogg'
   })[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
 
-  navigator.serviceWorker?.addEventListener('message', async event => {
-    const {id, start, count} = event.data || {};
-    const reply = event.ports[0];
+  navigator.serviceWorker?.addEventListener('message', event => {
+    const {id, start, end, protocol} = event.data || {};
+    const port = event.ports[0];
     const source = media.get(id);
-    if (event.source !== navigator.serviceWorker.controller || !reply || !source ||
-        !Number.isSafeInteger(start) || !Number.isSafeInteger(count) || start < 0 ||
-        count < 1 || count > 512 * 1024 || start + count > source.size) return;
-    try {
-      const bytes = await source.downloadBuffer({start, end:start + count - 1, maxConnections:1, forceHttps:true});
+    if (event.source !== navigator.serviceWorker.controller || !port || !source || protocol !== 2 ||
+        !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 ||
+        end < start || end >= source.file.size) return;
+    let stream;
+    let timer;
+    let remaining = end - start + 1;
+    let count = 0;
+    const close = () => {
+      clearTimeout(timer);
+      source.streams.delete(close);
+      port.close();
+      stream?.destroy();
+    };
+    const fail = () => {
+      port.postMessage(null);
+      close();
+    };
+    const read = () => {
+      if (!count) return;
+      const bytes = stream.read(count);
+      if (!bytes) return;
+      clearTimeout(timer);
       const chunk = Uint8Array.from(bytes);
-      if (chunk.length !== count) throw new Error();
-      reply.postMessage(chunk.buffer, [chunk.buffer]);
-    } catch { reply.postMessage(null); }
+      remaining -= chunk.length;
+      count = 0;
+      port.postMessage(chunk.buffer, [chunk.buffer]);
+      if (!remaining) close();
+    };
+
+    try {
+      stream = source.file.download({start, end, maxConnections:1, forceHttps:true, manualRead:true});
+      source.streams.add(close);
+      stream.on('error', fail);
+      stream.on('readable', read);
+      stream.on('end', () => { if (remaining) fail(); });
+      port.onmessage = ({data}) => {
+        if (data === 'cancel') return close();
+        if (count || !Number.isSafeInteger(data) || data < 1 || data > Math.min(256 * 1024, remaining)) return fail();
+        clearTimeout(timer);
+        timer = setTimeout(close, 45000);
+        count = data;
+        read();
+      };
+    } catch { fail(); }
   });
 
   async function mediaAvailable() {
@@ -104,10 +135,12 @@
 
   function mediaSource(element, file, type) {
     const id = crypto.randomUUID();
-    media.set(id, file);
+    const source = {file, streams:new Set()};
+    media.set(id, source);
     element.src = new URL('browser-media/' + id + '?size=' + file.size + '&type=' + encodeURIComponent(type), appUrl);
     return () => {
       media.delete(id);
+      for (const close of source.streams) close();
       element.removeAttribute('src');
       element.load();
     };
@@ -116,6 +149,7 @@
   async function play(file) {
     const dialog = document.getElementById('preview');
     const body = document.getElementById('previewBody');
+    stopThumbnail?.();
     body.textContent = 'Opening stream…';
     let closed = false;
     let release;
@@ -128,8 +162,9 @@
     }
     const type = fileType(file.name);
     const item = document.createElement(type.startsWith('audio/') ? 'audio' : 'video');
-    item.controls = true;
+    item.controls = item.tagName === 'AUDIO';
     item.playsInline = true;
+    item.preload = 'auto';
     item.onerror = () => {
       if (!closed && dialog.open) body.textContent = 'This video or audio could not play in your browser. Download the original and open it in a compatible player.';
     };
@@ -139,7 +174,7 @@
       body.textContent = 'This video requires a licensed player.';
     }, {once:true});
     release = mediaSource(item, file, type);
-    body.replaceChildren(item);
+    body.replaceChildren(item.controls ? item : window.createCloudShelfPlayer(item, dialog));
     item.play().catch(() => {});
   }
 
@@ -147,6 +182,7 @@
   const observed = new Map();
   let pending = [];
   let thumbnailRunning = false;
+  let stopThumbnail;
 
   function paintThumbnail(icon, image) {
     if (!image || !icon.isConnected) return;
@@ -167,6 +203,7 @@
     if (!video.canPlayType(type)) return null;
     return new Promise(resolve => {
       const finish = image => {
+        stopThumbnail = null;
         clearTimeout(timer);
         video.onloadeddata = null;
         video.onerror = null;
@@ -175,6 +212,7 @@
       };
       const timer = setTimeout(() => finish(null), 10000);
       const release = mediaSource(video, file, type);
+      stopThumbnail = () => finish(undefined);
       video.onerror = () => finish(null);
       video.addEventListener('encrypted', () => finish(null), {once:true});
       video.onloadeddata = () => {
@@ -196,13 +234,14 @@
     if (thumbnailRunning) return;
     thumbnailRunning = true;
     try {
-      while (pending.length) {
+      while (pending.length && !document.getElementById('preview').open) {
         const [icon, file] = pending.shift();
         if (!icon.isConnected) continue;
         let image = thumbnailCache.get(file);
         if (image === undefined) {
           image = await createThumbnail(file).catch(() => null);
-          thumbnailCache.set(file, image);
+          if (image !== undefined) thumbnailCache.set(file, image);
+          else pending.unshift([icon, file]);
         }
         paintThumbnail(icon, image);
       }
@@ -210,6 +249,8 @@
       thumbnailRunning = false;
     }
   }
+
+  document.getElementById('preview').addEventListener('close', loadThumbnails);
 
   const observer = new IntersectionObserver(entries => {
     for (const {target, isIntersecting} of entries) {
@@ -235,17 +276,6 @@
     saveSettings: value => write('settings', value),
     pickUpload: filePicker,
     pickDownload: destination,
-    async readUpload() {
-      if (!chosen || position >= chosen.size) return null;
-      const chunk = new Uint8Array(await chosen.slice(position, position + 65536).arrayBuffer());
-      position += chunk.length;
-      let value = '';
-      for (let offset = 0; offset < chunk.length; offset += 8192) {
-        value += String.fromCharCode(...chunk.subarray(offset, offset + 8192));
-      }
-      return btoa(value);
-    },
-    finishUpload() { chosen = null; position = 0; },
     async writeDownload(part) {
       try {
         if (Array.isArray(output)) output.push(part);
@@ -264,9 +294,6 @@
           const link = document.createElement('a');
           link.download = downloadName;
           link.href = downloadUrl;
-          document.body.append(link);
-          link.click();
-          link.remove();
           link.textContent = 'Save file';
           return link;
         } else if (success) await stream.close();
@@ -286,23 +313,26 @@
         window.shareResult(response.ok ? await response.json() : null);
       } catch { window.shareResult(null); }
     },
-    async serverUpload(server, key, name) {
-      try {
-        const result = await new Promise((resolve, reject) => {
-          const request = new XMLHttpRequest();
-          request.open('PUT', serverUrl(server) + '/v1/uploads?name=' + encodeURIComponent(name));
-          request.setRequestHeader('Authorization', 'Bearer ' + key);
-          request.setRequestHeader('Content-Type', 'application/octet-stream');
-          request.responseType = 'json';
-          request.upload.onprogress = event => window.serverUploadProgress(event.loaded, event.total);
-          request.onload = () => resolve(request.response);
-          request.onerror = reject;
-          request.onabort = reject;
-          request.send(chosen);
-        });
-        window.serverUploadResult(result);
-      } catch { window.serverUploadResult(null); }
-      finally { this.finishUpload(); }
+    serverUpload(server, key, file, signal, onProgress, onCommit) {
+      return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('PUT', serverUrl(server) + '/v1/uploads?name=' + encodeURIComponent(file.name));
+        request.setRequestHeader('Authorization', 'Bearer ' + key);
+        request.setRequestHeader('Content-Type', 'application/octet-stream');
+        request.responseType = 'json';
+        request.upload.onprogress = event => onProgress(event.loaded);
+        request.upload.onload = onCommit;
+        const abort = () => request.abort();
+        signal.addEventListener('abort', abort, {once:true});
+        request.onloadend = () => signal.removeEventListener('abort', abort);
+        request.onload = () => {
+          if (request.status >= 200 && request.status < 300 && request.response?.account) resolve(request.response);
+          else reject(new Error(request.response?.error || 'Companion server upload failed.'));
+        };
+        request.onerror = () => reject(new Error('Could not reach the companion server.'));
+        request.onabort = () => reject(signal.reason);
+        request.send(file);
+      });
     },
     play,
     resetThumbnails() {

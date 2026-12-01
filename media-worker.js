@@ -3,20 +3,6 @@
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
 
-function requestChunk(client, id, start, count) {
-  return new Promise((resolve, reject) => {
-    const channel = new MessageChannel();
-    const timer = setTimeout(() => { channel.port1.close(); reject(new Error('Media request timed out.')); }, 30000);
-    channel.port1.onmessage = event => {
-      clearTimeout(timer);
-      channel.port1.close();
-      if (event.data?.byteLength === count) resolve(new Uint8Array(event.data));
-      else reject(new Error('Media data unavailable.'));
-    };
-    client.postMessage({id, start, count}, [channel.port2]);
-  });
-}
-
 async function responseFor(event, url, id) {
   const client = await self.clients.get(event.clientId);
   const size = Number(url.searchParams.get('size'));
@@ -30,14 +16,56 @@ async function responseFor(event, url, id) {
     return new Response(null, {status:416, headers:{'Content-Range':'bytes */' + size}});
   }
   const length = end - position + 1;
+  const channel = new MessageChannel();
+  const port = channel.port1;
+  let cancelled = false;
+  let pending;
+  function close() {
+    cancelled = true;
+    port.postMessage('cancel');
+    port.close();
+    pending?.(null);
+  }
+  client.postMessage({id, start:position, end, protocol:2}, [channel.port2]);
+
+  let first = true;
   const body = new ReadableStream({
     async pull(controller) {
-      const count = Math.min(512 * 1024, end - position + 1);
-      if (!count) { controller.close(); return; }
-      const chunk = await requestChunk(client, id, position, count);
-      controller.enqueue(chunk);
-      position += count;
-    }
+      if (cancelled) return;
+      if (position > end) {
+        controller.close();
+        close();
+        return;
+      }
+      const count = Math.min((first ? 64 : 256) * 1024, end - position + 1);
+      first = false;
+      try {
+        const bytes = await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => pending(null), 30000);
+          pending = data => {
+            clearTimeout(timer);
+            port.onmessage = null;
+            pending = null;
+            if (data?.byteLength === count) resolve(new Uint8Array(data));
+            else reject(new Error('MEGA media data unavailable.'));
+          };
+          port.onmessage = event => pending(event.data);
+          port.postMessage(count);
+        });
+        if (cancelled) return;
+        position += bytes.length;
+        controller.enqueue(bytes);
+        if (position > end) {
+          controller.close();
+          close();
+        }
+      } catch (error) {
+        if (cancelled) return;
+        controller.error(error);
+        close();
+      }
+    },
+    cancel: close
   });
   return new Response(body, {status:range ? 206 : 200, headers:{
     'Content-Type':type, 'Content-Length':String(length), 'Accept-Ranges':'bytes', 'Cache-Control':'no-store',

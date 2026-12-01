@@ -3,12 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' https://cdn.plyr.io; style-src 'self' 'unsafe-inline' https://cdn.plyr.io; connect-src https://*.mega.co.nz https://*.mega.nz https://*.mega.io; worker-src 'self'; media-src 'self' blob:; frame-src blob:; img-src blob: data: https://cdn.plyr.io; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src https://*.mega.co.nz https://*.mega.nz https://*.mega.io; worker-src 'self'; media-src 'self' blob:; frame-src blob:; img-src blob: data:; form-action 'none'; base-uri 'none'">
 <title>CloudShelf</title>
 <link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="https://cdn.plyr.io/3.7.8/plyr.css">
-<script defer src="browser.js"></script>
-<script defer src="megajs.js"></script>
+<script defer src="video-player.js"></script><script defer src="browser.js"></script><script defer src="megajs.js"></script>
 <script defer src="pool.js"></script>
 <script defer src="app.js"></script>
 </head>
@@ -48,7 +46,8 @@
     <h2 id="locationTitle">My files</h2>
     <nav id="path" aria-label="Folder path"></nav>
     <p id="trashHint" hidden>Restore items to My files or delete them permanently.</p>
-    <p id="sharedHint" hidden>Browse and download folders shared with this MEGA account.</p>
+    <p id="sharedHint" hidden>Open a folder to see its contents and upload permissions.</p>
+    <p id="sharedStorage" class="shared-storage" hidden></p>
     <div class="toolbar">
       <button id="up">Up</button><button id="refresh">Refresh</button><button class="primary" id="upload">Upload file</button>
     </div>
@@ -61,6 +60,20 @@
   </section>
   </div>
 </main>
+<aside id="uploadPanel" aria-label="Upload progress" hidden>
+  <button id="uploadToggle" aria-controls="uploadDetails" aria-expanded="true">Uploads</button>
+  <div id="uploadDetails">
+    <strong id="uploadName"></strong>
+    <progress id="uploadProgress" aria-label="Upload progress"></progress>
+    <p id="uploadBytes"></p>
+    <p id="uploadMessage" role="status"></p>
+    <div class="actions">
+      <button id="uploadPause">Pause</button>
+      <button id="uploadCancel">Cancel</button>
+      <button id="uploadClose" hidden>Dismiss</button>
+    </div>
+  </div>
+</aside>
 <dialog id="preview" aria-labelledby="previewTitle">
   <div class="preview-header"><h2 id="previewTitle"></h2><button id="previewDownload">Download</button><button id="closePreview" autofocus>Close</button></div>
   <div id="previewBody"></div>
@@ -84,25 +97,5 @@
   <p id="shareStatus" role="status"></p>
   <div id="shareActions" class="actions" hidden><button id="copyShare">Copy</button><button id="sendShare">Share</button></div>
 </dialog>
-<script src="https://cdn.plyr.io/3.7.8/plyr.js"></script>
-<script>
-  const plyrSettings = {
-    keyboard: { focused: true, global: true },
-    tooltips: { controls: true, seek: true }
-  };
-
-  function setupAllVideos() {
-    document.querySelectorAll('video:not(.plyr-ready)').forEach((video) => {
-      video.classList.add('plyr-ready');
-      new Plyr(video, plyrSettings);
-    });
-  }
-
-  document.addEventListener('DOMContentLoaded', setupAllVideos);
-  new MutationObserver(setupAllVideos).observe(document.body, {
-    childList: true,
-    subtree: true
-  });
-</script>
 </body>
 </html>
