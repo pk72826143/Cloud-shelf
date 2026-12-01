@@ -9,6 +9,7 @@
 <script defer src="browser.js"></script><script defer src="megajs.js"></script>
 <script defer src="pool.js"></script>
 <script defer src="app.js"></script>
+  <link rel="stylesheet" href="https://cdn.plyr.io/3.7.8/plyr.css" />
 </head>
 <body>
 <header>
@@ -82,5 +83,25 @@
   <p id="shareStatus" role="status"></p>
   <div id="shareActions" class="actions" hidden><button id="copyShare">Copy</button><button id="sendShare">Share</button></div>
 </dialog>
+  <script src="https://cdn.plyr.io/3.7.8/plyr.js"></script>
+<script>
+  const plyrSettings = {
+    keyboard: { focused: true, global: true },
+    tooltips: { controls: true, seek: true }
+  };
+
+  function setupAllVideos() {
+    document.querySelectorAll('video:not(.plyr-ready)').forEach((video) => {
+      video.classList.add('plyr-ready');
+      new Plyr(video, plyrSettings);
+    });
+  }
+
+  document.addEventListener('DOMContentLoaded', setupAllVideos);
+  new MutationObserver(setupAllVideos).observe(document.body, {
+    childList: true,
+    subtree: true
+  });
+</script>
 </body>
 </html>
